@@ -25,6 +25,7 @@
 //!   rescue are personality-agnostic; only register access,
 //!   syscall numbering and a few argument layouts differ.
 
+mod hostboot;
 mod names32;
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -1331,7 +1332,30 @@ fn scratch_write_fast(pid: i32, cursor: &mut u64, s: &str) -> Option<u64> {
 // whole tree down with it (M0 spec section 4, extended to the tree).
 static GUEST_PID: AtomicI32 = AtomicI32::new(0);
 
+/// 0.9.177 host-boot mode: SIGTERM no longer exits
+/// from the handler. There is no single guest root
+/// to kill; the handler flags the request and wakes
+/// W0's loop through the SIGCHLD self-pipe, and the
+/// loop kills the service tree and drains waitpid
+/// before exiting (spec 3.5). Init mode keeps the
+/// original handler behaviour byte-for-byte.
+static HOST_BOOT_MODE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static TERM_REQ: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 extern "C" fn on_sigterm(_sig: i32) {
+    if HOST_BOOT_MODE.load(Ordering::Relaxed) {
+        TERM_REQ.store(true, Ordering::Relaxed);
+        let fd = SIGCHLD_WR.load(Ordering::Relaxed);
+        if fd >= 0 {
+            let b = [1u8; 1];
+            unsafe {
+                libc::write(fd, b.as_ptr() as *const libc::c_void, 1)
+            };
+        }
+        return;
+    }
     let p = GUEST_PID.load(Ordering::Relaxed);
     if p > 0 {
         unsafe { libc::kill(p, libc::SIGKILL) };
@@ -18406,6 +18430,10 @@ struct TracerCtx {
     /// until a candidate is born, and on W0 forever
     /// (it never adopts a root).
     dump_candidate: Option<i32>,
+    /// 0.9.177: host-orchestrated boot state (W0
+    /// only, --host-boot sessions). None in init
+    /// mode and in every worker.
+    host_boot: Option<Box<hostboot::HostBoot>>,
 }
 
 /// The shard table: which worker takes which guest
@@ -18501,6 +18529,7 @@ fn worker_main(
         kin_target: if wid == 2 { Some(6) } else { None },
         shard_root: 0,
         dump_candidate: None,
+        host_boot: None,
     };
     tracer_loop(ctx);
     sup!("worker W{wid} done");
@@ -18546,6 +18575,12 @@ enum NextStop {
     /// no stop; S10 I3 charges handling time as
     /// reap-to-reap minus it).
     Stop(i32, i32, std::time::Instant, std::time::Duration),
+    /// 0.9.177: the host-boot deadline passed with
+    /// no stop pending; the loop runs its restart /
+    /// stop-escalation tick and asks again. Never
+    /// returned without a deadline (init mode and
+    /// workers poll forever, as before).
+    Timeout,
     End,
 }
 
@@ -18566,12 +18601,21 @@ fn next_stop(
     dump_candidate: &mut Option<i32>,
     futex_acct: &HashMap<(i32, u32), FutexAcct>,
     selfpipe_rd: i32,
+    deadline: Option<std::time::Instant>,
 ) -> NextStop {
     // S10 I3: time blocked in this call's poll is
     // accumulated so the caller can subtract it
     // from the previous stop's reap-to-reap span.
     let mut idle = std::time::Duration::ZERO;
     loop {
+        // 0) Host-boot session end: the SIGTERM
+        // handler flagged the request and woke the
+        // self-pipe; the loop's End arm kills the
+        // service tree and drains. W0 only.
+        if wid == 0 && TERM_REQ.load(Ordering::Relaxed) {
+            sup!("host-boot SIGTERM: ending session");
+            return NextStop::End;
+        }
         // 1) Drain every pending ptrace stop.
         let mut status: i32 = 0;
         let r = unsafe { libc::waitpid(-1, &mut status, WALL | libc::WNOHANG) };
@@ -18789,8 +18833,23 @@ fn next_stop(
             },
         ];
         let poll_t0 = std::time::Instant::now();
-        let n = unsafe { libc::poll(pfds.as_mut_ptr(), 2, -1) };
+        // Host-boot restart/stop deadlines bound the
+        // sleep; without one this is the old
+        // poll-forever.
+        let timeout_ms: i32 = match deadline {
+            Some(d) => d
+                .saturating_duration_since(poll_t0)
+                .as_millis()
+                .min(i32::MAX as u128) as i32,
+            None => -1,
+        };
+        let n =
+            unsafe { libc::poll(pfds.as_mut_ptr(), 2, timeout_ms) };
         idle += poll_t0.elapsed();
+        if n == 0 {
+            // Deadline reached with nothing pending.
+            return NextStop::Timeout;
+        }
         if n > 0 {
             if pfds[1].revents & libc::POLLIN != 0 {
                 let mut buf = [0u8; 128];
@@ -20596,6 +20655,7 @@ fn tracer_loop(ctx: TracerCtx) {
         kin_target,
         mut shard_root,
         mut dump_candidate,
+        mut host_boot,
     } = ctx;
     let selfpipe_rd = install_sigchld_pipe();
     if selfpipe_rd < 0 {
@@ -20676,6 +20736,9 @@ fn tracer_loop(ctx: TracerCtx) {
     // next_stop also drains coordinator pushes and is
     // where a worker learns the run is over.)
     'main_loop: loop {
+        let hb_deadline = host_boot
+            .as_ref()
+            .and_then(|hb| hb.next_deadline());
         let (pid, status) = match next_stop(
             wid,
             &mut coord,
@@ -20685,6 +20748,7 @@ fn tracer_loop(ctx: TracerCtx) {
             &mut dump_candidate,
             &futex_acct,
             selfpipe_rd,
+            hb_deadline,
         ) {
             NextStop::Stop(p, s, reap, idle) => {
                 // S10 I3: close the previous stop's
@@ -20701,9 +20765,24 @@ fn tracer_loop(ctx: TracerCtx) {
                 cur_stop = Some((stop_bucket(&procs, p, s), reap));
                 (p, s)
             }
+            NextStop::Timeout => {
+                // Host-boot restart / stop-escalation
+                // tick; not a stop, stop accounting
+                // carries over to the next reap.
+                if let Some(hb) = host_boot.as_mut() {
+                    hb.tick(&mut procs, &mut vcreds, &mut coord);
+                }
+                continue 'main_loop;
+            }
             NextStop::End => {
                 if let Some((b, t0)) = cur_stop.take() {
                     stop_acct.add(b, t0.elapsed());
+                }
+                if let Some(hb) = host_boot.as_mut() {
+                    // Spec 3.5 session end: kill the
+                    // service tree and drain waitpid
+                    // before the supervisor exits.
+                    hb.kill_all_drain(&procs);
                 }
                 break 'main_loop;
             }
@@ -20715,7 +20794,19 @@ fn tracer_loop(ctx: TracerCtx) {
                 // this tracer (a worker, the coordinator)
                 // reaped by the shared waitpid. Only W0 can
                 // see these; no guest state belongs to it.
+                // Host-boot exception: a handed-off
+                // service is W0's child, reaped here
+                // after its worker took the ptrace exit;
+                // that reap is the restart seat.
                 sup!("non-tracee child exited pid={pid} status={status:#x}");
+                if let Some(hb) = host_boot.as_mut() {
+                    let desc = if libc::WIFEXITED(status) {
+                        format!("code={}", libc::WEXITSTATUS(status))
+                    } else {
+                        format!("sig={}", libc::WTERMSIG(status))
+                    };
+                    hb.on_service_exit(pid, &desc);
+                }
                 continue;
             }
             let is_root = pid == root_pid;
@@ -20795,6 +20886,18 @@ fn tracer_loop(ctx: TracerCtx) {
             }
             coord.unregister_pid(pid);
             coord.oneway_park_remove(pid);
+            // Host-boot: a W0-traced service's exit
+            // drives restart/stop bookkeeping here
+            // (handed-off services take the non-tracee
+            // reap seat above). No-op in init mode.
+            if let Some(hb) = host_boot.as_mut() {
+                let desc = if libc::WIFEXITED(status) {
+                    format!("code={}", libc::WEXITSTATUS(status))
+                } else {
+                    format!("sig={}", libc::WTERMSIG(status))
+                };
+                hb.on_service_exit(pid, &desc);
+            }
             if is_root {
                 // The session ends with the root: kill whatever is
                 // left of the tree and drain the exit reports.
@@ -21137,6 +21240,10 @@ fn tracer_loop(ctx: TracerCtx) {
                 {
                     // The guest root's own launch exec must pass;
                     // every later exec goes through the exec rules.
+                    // Host-boot mode has root_pid=0, so this
+                    // pass-through can never fire there: every
+                    // spawned service's launch exec enters
+                    // entry_exec and is rewritten (spec 3.4).
                     *counts.entry((proc.compat, nr)).or_insert(0) += 1;
                     if seen.insert((proc.compat, nr)) {
                         sys!(
@@ -22752,7 +22859,22 @@ fn tracer_loop(ctx: TracerCtx) {
                 }
                 sup!("guest exec completed (launch)");
             } else {
-                sup!("exec completed pid={pid}");
+                // Host-boot: a spawned service forked
+                // from W0's native image; its launch
+                // exec flips it to the guest
+                // personality, same seat as the root's.
+                let hb_launch = host_boot
+                    .as_mut()
+                    .map(|hb| hb.take_pending_launch(pid))
+                    .unwrap_or(false);
+                if hb_launch {
+                    if let Some(p) = procs.get_mut(&pid) {
+                        p.compat = guest_compat;
+                    }
+                    sup!("exec completed pid={pid} (host-boot launch, compat={guest_compat})");
+                } else {
+                    sup!("exec completed pid={pid}");
+                }
             }
             cont_syscall(pid, 0);
         } else if sig == SIGTRAP
@@ -23870,6 +23992,20 @@ fn main() {
         Some(i) if i + 1 < argv.len() && argv[i + 1] != "--" => argv[i + 1].clone(),
         _ => String::new(),
     };
+    // 0.9.177 host-boot spike segment 1 (spec 3.1):
+    // --host-boot before "--" selects host-orchestrated
+    // boot; guestLib/argv are ignored in that mode
+    // (the shell still passes them as placeholders).
+    // Absent flag = init mode, behaviour unchanged.
+    let dashdash = argv.iter().position(|a| a == "--");
+    let host_boot = argv
+        .iter()
+        .position(|a| a == "--host-boot")
+        .map(|i| dashdash.map(|d| i < d).unwrap_or(true))
+        .unwrap_or(false);
+    if host_boot {
+        HOST_BOOT_MODE.store(true, Ordering::Relaxed);
+    }
     // Guest argv: everything after an optional "--", argv[0] first.
     // Defaults to the M0 single-word argv when absent.
     let guest_args: Vec<String> = match argv.iter().position(|a| a == "--") {
@@ -23928,6 +24064,47 @@ fn main() {
         guest_compat,
         coord.poll_fd(),
     );
+
+    if host_boot {
+        // Host-orchestrated boot (spec 3): no guest
+        // root fork, no output pipe (service stdio
+        // is /dev/null, init parity). W0 builds the
+        // property area, runs the boot sequence and
+        // spawns the ten services as its own traced
+        // children; root_pid=0 makes the handoff
+        // rule shard them by image exactly as init's
+        // direct children were sharded, and keeps
+        // the root launch-exec pass-through inert.
+        sup!("[hostboot] supervisor mode=host-boot (segment1)");
+        let mut procs: HashMap<i32, ProcState> = HashMap::new();
+        let mut vcreds: HashMap<i32, (u32, u32)> = HashMap::new();
+        let mut hb = Box::new(hostboot::HostBoot::new(&rootfs));
+        hb.boot(&mut procs, &mut vcreds, &mut coord);
+        let ctx = TracerCtx {
+            wid: 0,
+            rootfs,
+            bb_path,
+            loader_path,
+            guest_compat,
+            root_pid: 0,
+            coord,
+            procs,
+            vcreds,
+            wakes: Vec::new(),
+            root_launched: false,
+            seen: HashSet::new(),
+            counts: HashMap::new(),
+            shard_map,
+            kin_target: None,
+            shard_root: 0,
+            dump_candidate: None,
+            host_boot: Some(hb),
+        };
+        install_dump_signal();
+        tracer_loop(ctx);
+        sup!("supervisor done");
+        return;
+    }
 
     let mut pipe_fds = [0i32; 2];
     if unsafe { libc::pipe2(pipe_fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
@@ -24034,6 +24211,7 @@ fn main() {
         kin_target: None,
         shard_root: 0,
         dump_candidate: None,
+        host_boot: None,
     };
     // Freeze forensics (0.9.81): take the shell's
     // SIGUSR2 stack-dump requests from here on. Every

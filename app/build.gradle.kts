@@ -25,8 +25,8 @@ android {
         applicationId = "com.yongshuai.paxvm"
         minSdk = 26
         targetSdk = 34
-        versionCode = 222
-        versionName = "0.9.176"
+        versionCode = 223
+        versionName = "0.9.177"
         ndk {
             abiFilters += "arm64-v8a"
         }

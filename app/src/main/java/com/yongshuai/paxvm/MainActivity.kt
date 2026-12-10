@@ -116,6 +116,13 @@ class MainActivity : Activity() {
     private lateinit var startButton: Button
     private lateinit var probeButton: Button
     private lateinit var gbButton: Button
+
+    // 0.9.177 host-boot spike segment 1: GB boot mode
+    // toggle (long-press the GB button). Default is
+    // the init path; host-boot passes --host-boot to
+    // the supervisor, which orchestrates the ten
+    // services itself. Same APK, same payload.
+    private var gbHostBoot = false
     private lateinit var stopButton: Button
     private lateinit var copyButton: Button
     private lateinit var saveButton: Button
@@ -421,6 +428,18 @@ class MainActivity : Activity() {
         // S5c-era count) should see it.
         "sleep 5",
         "/system/bin/lbprobe list2",
+        // 0.9.177 host-boot spike segment 0: full
+        // property table into the kmsg capture (the
+        // existing log channel the shell dumps after
+        // the session). Same probe, same timing in
+        // both boot modes: the init-mode run is the
+        // gold standard, the host-boot run is judged
+        // against it (spec section 6). Measurement
+        // only; boot behaviour is untouched.
+        "echo paxprobe-props-begin >> /dev/__kmsg__",
+        "/system/bin/getprop >> /dev/__kmsg__",
+        "echo paxprobe-props-end >> /dev/__kmsg__",
+        "mkdir /data/PROPS_DUMPED",
         // S6 gun 4 white-box: gbprobe walks the real
         // graphics client stack step by step (GB_ markers)
         // as its own init service (see gbInitRc) under the
@@ -944,7 +963,25 @@ class MainActivity : Activity() {
                     bbLib = "libbusybox32.so",
                     loaderLib = "libgbloader.so",
                     gb = true,
+                    hostBoot = gbHostBoot,
                 )
+            }
+            // Long-press toggles host-boot mode
+            // (0.9.177 spike segment 1); the button
+            // label carries the mode so a field run
+            // can never be misread after the fact.
+            setOnLongClickListener {
+                gbHostBoot = !gbHostBoot
+                text = if (gbHostBoot) "啟動GB·宿主" else "啟動GB"
+                appendLog(
+                    "[shell] GB boot mode: " +
+                        if (gbHostBoot) {
+                            "host-boot (宿主編排, segment1)"
+                        } else {
+                            "init (原版 init)"
+                        },
+                )
+                true
             }
         }
         stopButton = Button(this).apply {
@@ -1241,7 +1278,7 @@ class MainActivity : Activity() {
                 n.startsWith("GET_H_") || n.startsWith("GONE_") ||
                 n.startsWith("PING_") || n.startsWith("STAGE_IS_") ||
                 n.startsWith("FROMPROBE_IS_") || n.startsWith("LB") ||
-                n.startsWith("FB_")
+                n.startsWith("FB_") || n.startsWith("PROPS_")
             ) {
                 f.deleteRecursively()
             }
@@ -1818,6 +1855,7 @@ class MainActivity : Activity() {
         bbLib: String? = null,
         loaderLib: String? = null,
         gb: Boolean = false,
+        hostBoot: Boolean = false,
     ) {
         startButton.isEnabled = false
         probeButton.isEnabled = false
@@ -1825,7 +1863,10 @@ class MainActivity : Activity() {
         statusView.text =
             "rootfs: ${rootfs.absolutePath}\n狀態：準備中…"
         thread(name = "supervisor-start") {
-            startSupervisor(rootfs, guestLib, guestArgs, bbLib, loaderLib, gb)
+            startSupervisor(
+                rootfs, guestLib, guestArgs, bbLib, loaderLib,
+                gb, hostBoot,
+            )
         }
     }
 
@@ -1836,6 +1877,7 @@ class MainActivity : Activity() {
         bbLib: String? = null,
         loaderLib: String? = null,
         gb: Boolean = false,
+        hostBoot: Boolean = false,
     ) {
         if (supervisor != null) return
         val diagnostics = if (gb && StartupDiagnostics.isEnabled(this)) {
@@ -1874,6 +1916,12 @@ class MainActivity : Activity() {
         if (md != null) {
             cmd.add("--logdir")
             cmd.add(md.absolutePath)
+        }
+        if (gb && hostBoot) {
+            cmd.add("--host-boot")
+            appendLog("[shell] GB host-boot mode (--host-boot)")
+        } else if (gb) {
+            appendLog("[shell] GB init mode (stock init)")
         }
         cmd.add("--")
         cmd.addAll(guestArgs)
