@@ -1763,6 +1763,12 @@ struct ProcState {
     /// proxy (0.9.25): bookkeeping only -- delivery is not
     /// filtered by it. See entry_sigprocmask.
     sigmask: u32,
+    /// 0.9.181: virtual PR_SET_KEEPCAPS state (see
+    /// prctl_cred_answer). Bookkeeping only -- the
+    /// guest's capability sets are virtual, so the
+    /// flag's only job is answering GET_KEEPCAPS
+    /// consistently with what SET_KEEPCAPS was told.
+    keepcaps: bool,
     /// True once we have set ptrace options at the initial stop.
     options_set: bool,
     /// True once the initial stop has been consumed and the process
@@ -2291,6 +2297,7 @@ impl ProcState {
             is_root,
             compat,
             sigmask: 0,
+            keepcaps: false,
             parent: 0,
             exec_path: None,
             exec_blocked: false,
@@ -17502,6 +17509,76 @@ fn is_capset(compat: bool, nr: u64) -> bool {
     }
 }
 
+/// prctl credential options (0.9.181): the one
+/// uncovered cell in the zygote specialization
+/// sequence. SENSES patch 0010 records the 2.3
+/// sequence -- prctl(PR_SET_KEEPCAPS), setgroups,
+/// setgid(1000), setuid(1000), capset -- and that
+/// the first call already fails EPERM on the host:
+/// Android's zygote locks app processes'
+/// securebits with SECURE_KEEP_CAPS_LOCKED, and
+/// every guest process here descends from the app
+/// process, so a passed-through PR_SET_KEEPCAPS
+/// is answered by the host kernel, not the guest
+/// world. The rest of the sequence is already
+/// emulated (is_setid_emulated, is_capset); this
+/// seat closes the prctl corner of the same
+/// family: KEEPCAPS, SECUREBITS and CAPBSET
+/// options are credential bookkeeping and are
+/// answered from the virtual model. Every other
+/// prctl option (PR_SET_NAME and friends) passes
+/// through untouched.
+fn is_prctl_cred(compat: bool, nr: u64, option: u64) -> bool {
+    let is_prctl = if compat { nr == 172 } else { nr == 167 };
+    // PR_CAPBSET_READ 23, PR_CAPBSET_DROP 24,
+    // PR_GET_KEEPCAPS 7, PR_SET_KEEPCAPS 8,
+    // PR_GET_SECUREBITS 27, PR_SET_SECUREBITS 28.
+    is_prctl && matches!(option, 7 | 8 | 23 | 24 | 27 | 28)
+}
+
+/// Answer one prctl credential option from the
+/// virtual model. `keepcaps` is the tracee's
+/// bookkeeping flag, updated by SET_KEEPCAPS.
+/// Kernel-shaped answers: SET_KEEPCAPS takes 0/1
+/// only; CAPBSET options reject capability
+/// numbers past the modelled set (64) with
+/// -EINVAL; SECUREBITS reads back 0 (no locks in
+/// the guest world) and accepts writes silently,
+/// like the rest of the virtual credential state.
+fn prctl_cred_answer(option: u64, arg1: u64, keepcaps: &mut bool) -> i64 {
+    match option {
+        7 => *keepcaps as i64, // PR_GET_KEEPCAPS
+        8 => {
+            // PR_SET_KEEPCAPS
+            if arg1 > 1 {
+                -(libc::EINVAL as i64)
+            } else {
+                *keepcaps = arg1 == 1;
+                0
+            }
+        }
+        23 => {
+            // PR_CAPBSET_READ
+            if arg1 >= 64 {
+                -(libc::EINVAL as i64)
+            } else {
+                1
+            }
+        }
+        24 => {
+            // PR_CAPBSET_DROP
+            if arg1 >= 64 {
+                -(libc::EINVAL as i64)
+            } else {
+                0
+            }
+        }
+        27 => 0, // PR_GET_SECUREBITS
+        28 => 0, // PR_SET_SECUREBITS
+        _ => -(libc::EINVAL as i64),
+    }
+}
+
 /// ioprio_set / ioprio_get (compat 314/315, native
 /// 30/31): answered success here, like capset above.
 /// GB's init applies a service's `ioprio` line in the
@@ -18640,8 +18717,8 @@ fn next_stop(
         }
         // 2) Coordinator pushes: an adoption rebuilds a
         // tracee here; a wake completes a parked ioctl;
-        // a dump request SIGQUITs the system_server
-        // candidate.
+        // a dump request names the system_server
+        // candidate (0.9.181: logged, never SIGQUITed).
         coord.pump();
         // Freeze forensics relay (W0 only, 0.9.81):
         // the shell's dump request arrived as SIGUSR2,
@@ -18696,29 +18773,36 @@ fn next_stop(
                     // and was taken back). Drop it.
                 }
                 Push::DumpStacks => {
-                    // Freeze forensics (0.9.81): SIGQUIT
-                    // this worker's system_server
-                    // candidate, if it holds one (the
-                    // broadcast reaches every worker;
-                    // only one can). GB Dalvik's signal
-                    // catcher answers SIGQUIT with a full
-                    // Java stack dump and keeps running --
-                    // that non-lethality is the whole
-                    // point -- and the signal reaches the
-                    // guest by the ordinary reinjection at
-                    // its delivery stop.
-                    if let Some(cpid) = *dump_candidate {
-                        if procs.contains_key(&cpid) {
-                            if unsafe { libc::kill(cpid, libc::SIGQUIT) } == 0 {
-                                sup!(
-                                    "dumpstacks: SIGQUIT -> system_server pid={cpid}"
-                                );
-                            } else {
-                                sup!(
-                                    "dumpstacks: SIGQUIT -> system_server pid={cpid} failed errno={}",
-                                    errno()
-                                );
-                            }
+                    // Freeze forensics (0.9.81), hemostasis
+                    // (0.9.181): this arm used to SIGQUIT
+                    // the system_server candidate, on the
+                    // theory that GB Dalvik's signal
+                    // catcher answers with a stack dump
+                    // and keeps running. The 2026-12-10
+                    // field logs settled it the other
+                    // way: four sig3 deaths, every one
+                    // directly behind a dumpstacks line
+                    // -- through this supervisor's signal
+                    // injection path the guest dies
+                    // instead of dumping, so the
+                    // forensics executed the victim.
+                    // The signal is no longer sent. The
+                    // non-lethal evidence paths stay:
+                    // the wedge snapshot and servicer
+                    // faces (guest-triggered), the
+                    // guest traces export, and this log
+                    // line naming the candidate the
+                    // request would have hit.
+                    match *dump_candidate {
+                        Some(cpid) if procs.contains_key(&cpid) => {
+                            sup!(
+                                "dumpstacks: SIGQUIT suppressed (0.9.181 hemostasis); system_server candidate pid={cpid} left running"
+                            );
+                        }
+                        _ => {
+                            sup!(
+                                "dumpstacks: SIGQUIT suppressed (0.9.181 hemostasis); no system_server candidate on this worker"
+                            );
                         }
                     }
                 }
@@ -19379,10 +19463,13 @@ fn wedge_snapshot(
         return false;
     }
     // The snapshot is for the guest Watchdog's SIGQUIT.
-    // A host-sent one must not spend the one-shot: the
-    // DumpStacks path kill()s the candidate from this
-    // very supervisor, and a manual dump an hour before
-    // the wedge would leave nothing for the wedge. When
+    // A host-sent one must not spend the one-shot: a
+    // manual dump an hour before the wedge would leave
+    // nothing for the wedge. (0.9.181 retired the
+    // supervisor's own dumpstacks SIGQUIT -- it killed
+    // the candidate instead of dumping it -- so a
+    // host-sent SIGQUIT now only arrives if something
+    // outside sends one; the guard stays.) When
     // GETSIGINFO names a sender that is not one of our
     // tracees, stay silent. On the device GETSIGINFO
     // usually fails; an unreadable siginfo falls
@@ -19820,6 +19907,30 @@ fn fatal_last_ref(bytes: &[u8], filled: usize) -> Option<(u32, u32, u32)> {
         off += len;
     }
     last
+}
+
+/// 0.9.181: bounded hex rendering of the bytes
+/// around a fault address, for the FATAL batch
+/// (SENSES patch 0035's crash-address byte dump).
+/// `bytes` is the window read from the stopped
+/// tracee starting at `base`; the fault address
+/// itself is marked with a `|` separator before
+/// its byte so the eye lands on it. Pure
+/// formatting -- the read happens at the call
+/// seat and a failed read prints nothing.
+fn fatal_bytes_str(base: u64, fault: u64, bytes: &[u8]) -> String {
+    let mut out = format!("at=0x{base:x} [");
+    for (i, b) in bytes.iter().enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        if base + i as u64 == fault {
+            out.push_str("| ");
+        }
+        out.push_str(&format!("{b:02x}"));
+    }
+    out.push(']');
+    out
 }
 
 /// The raw maps line containing `addr` in the
@@ -21064,8 +21175,15 @@ fn tracer_loop(ctx: TracerCtx) {
                         fr.stage = FillStage::Superseded;
                     }
                 }
-                if proc.compat && nr == 125 {
+                if (proc.compat && nr == 125) || (!proc.compat && nr == 226) {
+                    // 0.9.181: capture native mprotect
+                    // too, for the failure line at the
+                    // exit stop; the jitmp sampling
+                    // below stays compat-only.
                     pend.mprot = Some((regs.arg(0), regs.arg(1), regs.arg(2)));
+                    if !proc.compat {
+                        // fall through to the branch chain
+                    } else {
                     // 0.9.158 (s10-158-spec sections
                     // 1 and 6): admit this call to
                     // the proxied-mprotect register
@@ -21125,6 +21243,7 @@ fn tracer_loop(ctx: TracerCtx) {
                             }
                             JitMpGate::Suppress => {}
                         }
+                    }
                     }
                 }
                 // 0.9.140 (M1): futex entry capture, at
@@ -21715,6 +21834,23 @@ fn tracer_loop(ctx: TracerCtx) {
                         nr
                     ));
                     dirty = true;
+                } else if is_prctl_cred(proc.compat, nr, regs.arg(0)) {
+                    // Virtual credential prctl (see
+                    // is_prctl_cred): the KEEPCAPS /
+                    // SECUREBITS / CAPBSET options are
+                    // answered from the model, never
+                    // the host kernel -- the app
+                    // process's locked securebits would
+                    // answer PR_SET_KEEPCAPS with
+                    // EPERM in the middle of zygote's
+                    // specialization sequence.
+                    let option = regs.arg(0);
+                    let v = prctl_cred_answer(option, regs.arg(1), &mut proc.keepcaps);
+                    skip_syscall(pid, &mut regs, &mut pend, v);
+                    pend.desc = Some(format!(
+                        "prctl({nr}) option={option} FAKED -> {v} (virtual creds)"
+                    ));
+                    dirty = true;
                 } else if proc.compat && nr == 294
                     && regs.arg(1) == libc::SOL_SOCKET as u64
                     && matches!(regs.arg(2), 32 | 33)
@@ -22285,20 +22421,30 @@ fn tracer_loop(ctx: TracerCtx) {
                     // invisible, and 0.9.62's field run
                     // lost every SurfaceFlinger on W2 to
                     // an unexplained realtime signal (35).
+                    // 0.9.181: compat tgkill (268) joins
+                    // the family and the sender's virtual
+                    // uid rides the line (SENSES patch
+                    // 0090's who->whom), so a death's
+                    // preceding signals name their sender
+                    // in guest-world terms.
                     let killfam = if proc.compat {
-                        matches!(nr, 37 | 238 | 270)
+                        matches!(nr, 37 | 238 | 268 | 270)
                     } else {
                         matches!(nr, 129 | 130 | 131)
                     };
                     if killfam {
                         let (target, signum) =
-                            if nr == 270 || nr == 131 {
+                            if matches!(nr, 268 | 270 | 131) {
                                 (regs.arg(1), regs.arg(2))
                             } else {
                                 (regs.arg(0), regs.arg(1))
                             };
+                        let vuid = vcreds
+                            .get(&pid)
+                            .map(|c| c.0)
+                            .unwrap_or(0);
                         sys!(
-                            "{}({}) killfam pid={pid} target={target} sig={signum} (pass)",
+                            "{}({}) killfam pid={pid} vuid={vuid} target={target} sig={signum} (pass)",
                             nr_name(proc.compat, nr),
                             nr
                         );
@@ -22644,7 +22790,10 @@ fn tracer_loop(ctx: TracerCtx) {
                                 sys!("{d} => {ret}");
                             }
                         }
-                        if proc.compat && pend.nr == 125 && ret < 0 {
+                        if ((proc.compat && pend.nr == 125)
+                            || (!proc.compat && pend.nr == 226))
+                            && ret < 0
+                        {
                             // Telemetry (0.9.26): any failing
                             // compat mprotect, exec or not --
                             // the mspace growth path also
@@ -22652,9 +22801,19 @@ fn tracer_loop(ctx: TracerCtx) {
                             // NULLs allocations the same way.
                             // 0.9.31: name the denied VMA and
                             // the caller's context.
-                            let (addr, _, prot) = pend.mprot.unwrap_or((0, 0, 0));
+                            // 0.9.181: len joins the line
+                            // and native mprotect is covered
+                            // too (SENSES patch 0046's rule:
+                            // a refused mprotect the guest
+                            // cannot see becomes a sig11 at
+                            // the refused address, and
+                            // without this line the two
+                            // cannot be told apart).
+                            let (addr, len, prot) =
+                                pend.mprot.unwrap_or((0, 0, 0));
                             sup!(
-                                "mprotect FAILED pid={pid} ret={ret} addr={addr:#x} prot={prot:#x} vma=[{}] ctx=[{}]",
+                                "mprotect FAILED pid={pid} ret={ret} errno={} addr={addr:#x} len={len} prot={prot:#x} vma=[{}] ctx=[{}]",
+                                if ret > -4096 { -ret } else { 0 },
                                 vma_desc(pid, addr),
                                 selinux_ctx(pid)
                             );
@@ -23129,6 +23288,24 @@ fn tracer_loop(ctx: TracerCtx) {
                     sup!(
                         "FATAL sig={sig} pid={pid} pc=0x{pc:x} fault_addr=0x{addr:x}{regdump}"
                     );
+                    // 0.9.181: the bytes around the
+                    // fault address, one bounded line
+                    // (SENSES patch 0035). A wild
+                    // pointer into a live mapping and
+                    // a jump into data read differently
+                    // with the neighbourhood visible;
+                    // an unmapped fault address reads
+                    // nothing and prints nothing.
+                    if addr > 0x10000 {
+                        let base = addr.saturating_sub(16);
+                        let mut win = [0u8; 32];
+                        if read_mem(pid, base, &mut win) == Ok(32) {
+                            sup!(
+                                "FATAL bytes pid={pid} {}",
+                                fatal_bytes_str(base, addr, &win)
+                            );
+                        }
+                    }
                 } else {
                     sup!("FATAL sig={sig} pid={pid} pc=0x{pc:x} (no siginfo){regdump}");
                 }
@@ -27268,5 +27445,65 @@ f1234000-f1235000 rw-p 00000000 00:00 0 [stack]
         assert!(s2.contains("never mapped"), "{s2}");
         let s3 = map_hist_lookup(&h, 10, 0x7000);
         assert!(s3.contains("never mapped"), "{s3}");
+    }
+
+    // 0.9.181: the zygote specialization credential
+    // sequence (SENSES patch 0010) is covered cell
+    // by cell -- every call is answered from the
+    // virtual model, none reaches the host kernel.
+    #[test]
+    fn cred_sequence_fully_emulated() {
+        // compat: setgroups32, setgid32, setuid32,
+        // capset, prctl(PR_SET_KEEPCAPS).
+        for nr in [206u64, 214, 213] {
+            assert!(is_setid_emulated(true, nr), "compat nr {nr}");
+        }
+        assert!(is_capset(true, 185));
+        assert!(is_prctl_cred(true, 172, 8));
+        // native: setgroups, setgid, setuid, capset,
+        // prctl(PR_SET_KEEPCAPS).
+        for nr in [159u64, 144, 146] {
+            assert!(is_setid_emulated(false, nr), "native nr {nr}");
+        }
+        assert!(is_capset(false, 90));
+        assert!(is_prctl_cred(false, 167, 8));
+        // Non-credential prctl options pass through.
+        assert!(!is_prctl_cred(true, 172, 15)); // PR_SET_NAME
+        assert!(!is_prctl_cred(false, 167, 15));
+        // Wrong syscall numbers never match.
+        assert!(!is_prctl_cred(true, 167, 8));
+        assert!(!is_prctl_cred(false, 172, 8));
+    }
+
+    #[test]
+    fn prctl_cred_answers_round_trip() {
+        let mut keepcaps = false;
+        assert_eq!(prctl_cred_answer(7, 0, &mut keepcaps), 0);
+        assert_eq!(prctl_cred_answer(8, 1, &mut keepcaps), 0);
+        assert!(keepcaps);
+        assert_eq!(prctl_cred_answer(7, 0, &mut keepcaps), 1);
+        assert_eq!(prctl_cred_answer(8, 0, &mut keepcaps), 0);
+        assert!(!keepcaps);
+        assert_eq!(
+            prctl_cred_answer(8, 2, &mut keepcaps),
+            -(libc::EINVAL as i64)
+        );
+        assert_eq!(prctl_cred_answer(23, 21, &mut keepcaps), 1);
+        assert_eq!(
+            prctl_cred_answer(23, 64, &mut keepcaps),
+            -(libc::EINVAL as i64)
+        );
+        assert_eq!(prctl_cred_answer(24, 21, &mut keepcaps), 0);
+        assert_eq!(prctl_cred_answer(27, 0, &mut keepcaps), 0);
+        assert_eq!(prctl_cred_answer(28, 0x2f, &mut keepcaps), 0);
+    }
+
+    #[test]
+    fn fatal_bytes_marks_fault_byte() {
+        let bytes: Vec<u8> = (0u8..32).collect();
+        let s = fatal_bytes_str(0x8000, 0x8010, &bytes);
+        assert!(s.starts_with("at=0x8000 [00 01"), "{s}");
+        assert!(s.contains("0f | 10 11"), "{s}");
+        assert!(s.ends_with("1f]"), "{s}");
     }
 }

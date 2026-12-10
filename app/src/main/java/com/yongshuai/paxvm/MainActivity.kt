@@ -1099,20 +1099,22 @@ class MainActivity : Activity() {
     }
 
     /** Freeze forensics (0.9.81): ask the supervisor
-     * to make the guest's system_server dump all its
-     * Java thread stacks. The shell cannot speak the
-     * supervisor's coordinator protocol, so the
-     * request rides a signal: W0 leaves its pid in
-     * vm0/supervisor.pid at startup, and SIGUSR2
-     * (signal 12 on Android) is its request line --
-     * W0 relays it through the coordinator to the
-     * worker tracing zygote, which SIGQUITs
-     * system_server, and GB Dalvik's signal catcher
-     * answers with the dump (guest /data/anr/traces.txt
-     * and the guest log) without killing anything. The
-     * dump rides the next 「下載日誌」 export like any
-     * other guest evidence. A missing or stale pid
-     * file means no supervisor is running to ask. */
+     * about the guest's system_server. The shell
+     * cannot speak the supervisor's coordinator
+     * protocol, so the request rides a signal: W0
+     * leaves its pid in vm0/supervisor.pid at
+     * startup, and SIGUSR2 (signal 12 on Android) is
+     * its request line -- W0 relays it through the
+     * coordinator to the worker tracing zygote.
+     * 0.9.181 hemostasis: that worker used to SIGQUIT
+     * system_server expecting a Dalvik stack dump,
+     * but field logs showed the guest dying of sig3
+     * instead, every time -- the forensics executed
+     * the victim. The supervisor now only logs the
+     * candidate and leaves it running; the evidence
+     * rides the next 「下載日誌」 export as before.
+     * A missing or stale pid file means no
+     * supervisor is running to ask. */
     private fun requestGuestStackDump() {
         val pid = try {
             File(File(filesDir, "vm0"), "supervisor.pid")
@@ -1132,7 +1134,7 @@ class MainActivity : Activity() {
             android.os.Process.sendSignal(pid, 12)
             android.widget.Toast.makeText(
                 this,
-                "已請求傾印 system_server 堆疊（看 Download 日誌）",
+                "已記錄傾印請求（SIGQUIT 已停發，見 Download 日誌）",
                 android.widget.Toast.LENGTH_LONG,
             ).show()
         } catch (e: Exception) {
