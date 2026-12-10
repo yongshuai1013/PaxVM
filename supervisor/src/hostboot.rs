@@ -446,6 +446,25 @@ pub fn check_control_perms(
             || (gid != 0 && gid == AID_LOG))
 }
 
+/// ctl.* service-name aliases. The GB framework
+/// addresses the boot animation service as
+/// "bootanim" (the stock init.rc name), while
+/// our table -- inherited from gbInitRc -- calls
+/// it "bootanimation"; segment 2's field log
+/// showed ctl.start bootanim hitting unknown
+/// service twice and the animation never
+/// exiting. Resolve the alias at the ctl seat
+/// only: the table name and init.svc.* stay
+/// "bootanimation" so the gold-standard table
+/// comparison does not move. Unknown names pass
+/// through and still hit unknown service.
+pub fn resolve_service_alias(name: &str) -> &str {
+    match name {
+        "bootanim" => "bootanimation",
+        other => other,
+    }
+}
+
 /// One prop_msg (ps.c:360-422): cmd u32 LE,
 /// name[32], value[92]; cmd 1 = PROP_MSG_SETPROP.
 /// name/value tails are force-NULed exactly as
@@ -1124,6 +1143,11 @@ vuid={vu} name={name}");
         coord: &mut CoordClient,
     ) {
         hb!("ctl.{ctl} {svc}");
+        let resolved = resolve_service_alias(svc);
+        if resolved != svc {
+            hb!("ctl.{ctl} {svc} -> {resolved} (alias)");
+        }
+        let svc = resolved;
         match ctl {
             "start" => {
                 self.start_service(svc, procs, vcreds, coord)
@@ -1981,5 +2005,33 @@ androidboot.console=tty0",
         // plain write).
         assert!(hb.set_prop("service.bootanim.exit", "0"));
         std::mem::forget(area);
+    }
+
+    #[test]
+    fn bootanim_alias_resolves() {
+        // Framework name resolves to the table
+        // name; the table name itself and unknown
+        // names pass through unchanged (unknown
+        // still hits unknown service downstream).
+        assert_eq!(
+            resolve_service_alias("bootanim"),
+            "bootanimation"
+        );
+        assert_eq!(
+            resolve_service_alias("bootanimation"),
+            "bootanimation"
+        );
+        assert_eq!(
+            resolve_service_alias("nosuchsvc"),
+            "nosuchsvc"
+        );
+        assert!(SERVICES
+            .iter()
+            .any(|d| d.name
+                == resolve_service_alias("bootanim")));
+        assert!(!SERVICES
+            .iter()
+            .any(|d| d.name
+                == resolve_service_alias("nosuchsvc")));
     }
 }
