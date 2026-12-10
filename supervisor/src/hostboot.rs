@@ -1141,15 +1141,22 @@ pid(s) {:?}", targets.len(), targets);
                 libc::kill(*pid, libc::SIGKILL);
             }
         }
+        // Drain until every target is reaped. The
+        // coordinator and workers are also W0
+        // children but end by the death chain after
+        // W0 exits, so they are not waited on here.
+        let mut pending: HashSet<i32> =
+            targets.iter().copied().collect();
         let deadline = Instant::now() + Duration::from_secs(2);
         let mut reaped = 0usize;
-        loop {
+        while !pending.is_empty() {
             let mut status: i32 = 0;
             let r = unsafe {
                 libc::waitpid(-1, &mut status, WALL | libc::WNOHANG)
             };
             if r > 0 {
                 reaped += 1;
+                pending.remove(&r);
                 continue;
             }
             if r < 0 && errno() == libc::ECHILD {
@@ -1157,7 +1164,7 @@ pid(s) {:?}", targets.len(), targets);
             }
             if Instant::now() >= deadline {
                 hb!("session end drain: deadline, \
-{reaped} reaped, giving up");
+{reaped} reaped, {} left, giving up", pending.len());
                 break;
             }
             std::thread::sleep(Duration::from_millis(10));
