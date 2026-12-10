@@ -4587,6 +4587,19 @@ struct BinderState {
     /// (see SurfEv), keyed by arena name and taken
     /// by that arena's crash-leg settlement.
     surf_ev: HashMap<String, SurfEv>,
+    /// 0.9.182 (crash-dialog ring, SF delivery
+    /// seat): servicer restarts issued from wedge
+    /// snapshots (see sf_restart_gate) -- count and
+    /// last field instant, for the cooldown and the
+    /// per-session cap. The frozen servicer (SF's
+    /// mStateLock, s10-sf-futex-desk) outlives every
+    /// system_server tenure because nothing ever
+    /// restarts it; the restart is the guest init's
+    /// own semantics for a dead service, issued by
+    /// the supervisor only at a watchdog-declared
+    /// wedge with surface work unreplied.
+    sf_restart_count: u32,
+    sf_restart_last_t: u64,
     /// 0.9.141 (s9-141-desk P1): global issuance
     /// double-read account (see MSG_ONEWAY_ISSUANCE_
     /// STATS): snapshots of BC_REPLY buffers taken at
@@ -8105,6 +8118,10 @@ impl CoordServer {
                 // behind the chain dump's lines.
                 self.settle_perf_accounts();
                 let (holder, servicers, surf_ev, sweep) = holder;
+                // 0.9.182: surface-unreplied count for
+                // the servicer-restart gate below,
+                // read before the evidence is filed.
+                let surf_unreplied = surf_ev.as_ref().map(|ev| ev.n).unwrap_or(0);
                 // 0.9.153: file the snapshot's surface
                 // evidence under the wedged arena's
                 // name; its crash-leg settlement
@@ -8210,6 +8227,36 @@ impl CoordServer {
                         );
                     }
                     self.push_holder_sweep(&ss_arena, root);
+                    // 0.9.182: break the amplifier
+                    // across tenures -- restart the
+                    // frozen servicer (see
+                    // sf_restart_gate). The sweep
+                    // above has already photographed
+                    // the family; the kill that
+                    // follows is init's own semantics
+                    // for a dead service, and the
+                    // guest restarts it. The wedged
+                    // tenure is the watchdog's to
+                    // condemn; this buys the next
+                    // one a servicer whose mStateLock
+                    // is not already frozen.
+                    let now = field_t_ms();
+                    if sf_restart_gate(
+                        surf_unreplied,
+                        svc_arena == ss_arena,
+                        self.st.mgr_arena.as_deref() == Some(svc_arena.as_str()),
+                        now,
+                        self.st.sf_restart_last_t,
+                        self.st.sf_restart_count,
+                    ) {
+                        self.st.sf_restart_count += 1;
+                        self.st.sf_restart_last_t = now;
+                        let rc = unsafe { libc::kill(root, libc::SIGKILL) };
+                        bsup!(
+                            "binder: wedge-sf-restart servicer_arena={svc_arena} root={root} surf_unreplied={surf_unreplied} count={} kill_rc={rc} t={now}",
+                            self.st.sf_restart_count
+                        );
+                    }
                 }
             }
             MSG_REQ_FATAL_DUMP => {
@@ -9993,6 +10040,67 @@ enum SpawnGate {
     Outstanding,
     Capped,
     NoRoom,
+}
+
+/// 0.9.182: the servicer-restart gate, pure and
+/// unit-tested. A wedge snapshot is the guest
+/// watchdog's own declaration (it fires on the
+/// watchdog's SIGQUIT send), so by the time this
+/// gate is consulted the wedged tenure is already
+/// condemned; what the restart buys is the NEXT
+/// tenure -- the frozen servicer (SF mStateLock
+/// held by a posture no sweep has ever named,
+/// s10-sf-futex-desk sections 7-8) otherwise
+/// survives every system_server generation and
+/// re-wedges each one at the crash-dialog leg.
+/// The kill is real guest-visible semantics: the
+/// servicer dies, its outstanding surface call
+/// completes to the dialog thread as a dead-object
+/// failure exactly as on hardware when SF dies,
+/// the AMS monitor is released by the guest's own
+/// unwind, and init (guest init, or the host-boot
+/// orchestrator) restarts the service. Nothing is
+/// answered on the servicer's behalf and no reply
+/// is fabricated. Bounds: surface work from the
+/// wedged arena must stand unreplied (the
+/// SF-shaped evidence), the servicer must be
+/// neither the wedged arena nor the context
+/// manager, restarts are capped per session and
+/// cooled down so a servicer that re-freezes
+/// instantly cannot be kill-looped.
+const SF_RESTART_CAP: u32 = 10;
+const SF_RESTART_COOLDOWN_MS: u64 = 120_000;
+
+fn sf_restart_gate(
+    surf_unreplied: u32,
+    servicer_is_wedged: bool,
+    servicer_is_mgr: bool,
+    now_ms: u64,
+    last_ms: u64,
+    count: u32,
+) -> bool {
+    if surf_unreplied == 0 || servicer_is_wedged || servicer_is_mgr {
+        return false;
+    }
+    if count >= SF_RESTART_CAP {
+        return false;
+    }
+    if count > 0 && now_ms.saturating_sub(last_ms) < SF_RESTART_COOLDOWN_MS {
+        return false;
+    }
+    true
+}
+
+/// 0.9.182: a syscall return is a failure only in
+/// the errno window [-4095, -1]; address-shaped
+/// returns with the sign bit set (mmap-family
+/// results read at a misaligned pend stop) are
+/// not failures. The 0.9.181 field's mprotect
+/// FAILED line printed 25 such noise rows
+/// (field-0.9.181-ignition-classification
+/// section 2.2).
+fn syscall_ret_failed(ret: i64) -> bool {
+    (-4095..=-1).contains(&ret)
 }
 
 fn spawn_gate(
@@ -22792,7 +22900,7 @@ fn tracer_loop(ctx: TracerCtx) {
                         }
                         if ((proc.compat && pend.nr == 125)
                             || (!proc.compat && pend.nr == 226))
-                            && ret < 0
+                            && syscall_ret_failed(ret)
                         {
                             // Telemetry (0.9.26): any failing
                             // compat mprotect, exec or not --
@@ -26095,6 +26203,48 @@ mod tests {
             spawn_gate(true, false, 0, 2, 15, 4092, 4096),
             SpawnGate::Send
         );
+    }
+
+    // 0.9.182: the servicer-restart gate -- surface
+    // work unreplied is required, the wedged arena
+    // and the context manager are never restarted,
+    // and cooldown plus cap bound the kill rate.
+    #[test]
+    fn sf_restart_gate_bounds() {
+        // The wedge geometry: surface unreplied,
+        // servicer distinct, first restart.
+        assert!(sf_restart_gate(1, false, false, 90_000, 0, 0));
+        // No surface evidence: not SF-shaped.
+        assert!(!sf_restart_gate(0, false, false, 90_000, 0, 0));
+        // Never the wedged arena, never the manager.
+        assert!(!sf_restart_gate(1, true, false, 90_000, 0, 0));
+        assert!(!sf_restart_gate(1, false, true, 90_000, 0, 0));
+        // Cooldown: a re-freeze inside the window
+        // does not kill again; after it, it may.
+        assert!(!sf_restart_gate(1, false, false, 150_000, 90_000, 1));
+        assert!(sf_restart_gate(1, false, false, 210_000, 90_000, 1));
+        // Cap: the session budget is finite.
+        assert!(!sf_restart_gate(
+            1,
+            false,
+            false,
+            9_999_999,
+            0,
+            SF_RESTART_CAP
+        ));
+    }
+
+    // 0.9.182: errno-window return classification;
+    // address-shaped returns are not failures.
+    #[test]
+    fn syscall_ret_failed_window() {
+        assert!(syscall_ret_failed(-13));
+        assert!(syscall_ret_failed(-1));
+        assert!(syscall_ret_failed(-4095));
+        assert!(!syscall_ret_failed(0));
+        assert!(!syscall_ret_failed(-4096));
+        assert!(!syscall_ret_failed(0xe7df0208u32 as i32 as i64));
+        assert!(!syscall_ret_failed(i32::MIN as i64));
     }
 
     // 0.9.153: a registration answers an
