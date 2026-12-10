@@ -446,9 +446,28 @@ class MainActivity : Activity() {
         // the export carries it as props-dump.txt.
         // The prepare step already deletes PROPS_*
         // in /data, so each session starts clean.
+        // 0.9.179 host-boot spike segment 2: the
+        // section 6.4 four client probes, same
+        // script both modes (init mode answers via
+        // real init, host-boot via the supervisor's
+        // property service; verdicts must match).
+        // Cell 2 (debug.* write) is the existing
+        // debug.fromprobe above. Cell 3: ro.* write
+        // must be refused, value unchanged. Cell 4:
+        // paxsvc propsvc drops to uid 10000 and
+        // writes service.* -- must be refused.
+        // Cell 1 reads land in the propcheck lines
+        // appended after the dump's end marker.
+        "/system/bin/setprop ro.build.id paxprobe-hacked",
+        "/system/bin/paxsvc propsvc",
+        "sleep 1",
         "echo paxprobe-props-begin > /data/PROPS_DUMP.txt",
         "/system/bin/getprop >> /data/PROPS_DUMP.txt",
         "echo paxprobe-props-end >> /data/PROPS_DUMP.txt",
+        "echo paxprobe-propcheck ro.build.id=\$(/system/bin/getprop ro.build.id) >> /data/PROPS_DUMP.txt",
+        "echo paxprobe-propcheck ro.EMPTY_APP_MEM=\$(/system/bin/getprop ro.EMPTY_APP_MEM) >> /data/PROPS_DUMP.txt",
+        "echo paxprobe-propcheck debug.fromprobe=\$(/system/bin/getprop debug.fromprobe) >> /data/PROPS_DUMP.txt",
+        "echo paxprobe-propcheck service.paxprobe=\$(/system/bin/getprop service.paxprobe) >> /data/PROPS_DUMP.txt",
         "mkdir /data/PROPS_DUMPED",
         // S6 gun 4 white-box: gbprobe walks the real
         // graphics client stack step by step (GB_ markers)
@@ -1426,7 +1445,9 @@ class MainActivity : Activity() {
         // gralloc.paxvm.so (a byte copy of gralloc.default.so
         // under the ro.hardware variant name); nothing else in
         // the payload changed.
-        val marker = File(sysDir, ".gbsystem-v20")
+        // v21 (0.9.179, host-boot segment 2): paxsvc gains
+        // the propsvc mode (non-root service.* write probe).
+        val marker = File(sysDir, ".gbsystem-v21")
         if (!marker.exists()) {
             // The payload is authoritative: wipe the old tree
             // before extracting. Overlay extraction never

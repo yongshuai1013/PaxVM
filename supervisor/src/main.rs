@@ -20736,9 +20736,23 @@ fn tracer_loop(ctx: TracerCtx) {
     // next_stop also drains coordinator pushes and is
     // where a worker learns the run is over.)
     'main_loop: loop {
-        let hb_deadline = host_boot
-            .as_ref()
-            .and_then(|hb| hb.next_deadline());
+        // Host-boot property service (segment 2):
+        // accept/read at the loop head, and cap the
+        // poll below at 100ms so a setprop from an
+        // otherwise idle guest is answered promptly
+        // instead of waiting for the next stop.
+        // Init mode: host_boot is None, both no-op.
+        if let Some(hb) = host_boot.as_mut() {
+            hb.service_props(&mut procs, &mut vcreds, &mut coord);
+        }
+        let hb_deadline = host_boot.as_ref().map(|hb| {
+            let cap = std::time::Instant::now()
+                + std::time::Duration::from_millis(100);
+            match hb.next_deadline() {
+                Some(d) if d < cap => d,
+                _ => cap,
+            }
+        });
         let (pid, status) = match next_stop(
             wid,
             &mut coord,
@@ -20771,6 +20785,9 @@ fn tracer_loop(ctx: TracerCtx) {
                 // carries over to the next reap.
                 if let Some(hb) = host_boot.as_mut() {
                     hb.tick(&mut procs, &mut vcreds, &mut coord);
+                    hb.service_props(
+                        &mut procs, &mut vcreds, &mut coord,
+                    );
                 }
                 continue 'main_loop;
             }
@@ -20805,7 +20822,7 @@ fn tracer_loop(ctx: TracerCtx) {
                     } else {
                         format!("sig={}", libc::WTERMSIG(status))
                     };
-                    hb.on_service_exit(pid, &desc);
+                    hb.on_service_exit(pid, &desc, &mut procs, &mut vcreds, &mut coord);
                 }
                 continue;
             }
@@ -20896,7 +20913,7 @@ fn tracer_loop(ctx: TracerCtx) {
                 } else {
                     format!("sig={}", libc::WTERMSIG(status))
                 };
-                hb.on_service_exit(pid, &desc);
+                hb.on_service_exit(pid, &desc, &mut procs, &mut vcreds, &mut coord);
             }
             if is_root {
                 // The session ends with the root: kill whatever is
@@ -24075,7 +24092,7 @@ fn main() {
         // rule shard them by image exactly as init's
         // direct children were sharded, and keeps
         // the root launch-exec pass-through inert.
-        sup!("[hostboot] supervisor mode=host-boot (segment1)");
+        sup!("[hostboot] supervisor mode=host-boot (segment2)");
         let mut procs: HashMap<i32, ProcState> = HashMap::new();
         let mut vcreds: HashMap<i32, (u32, u32)> = HashMap::new();
         let mut hb = Box::new(hostboot::HostBoot::new(&rootfs));

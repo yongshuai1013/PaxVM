@@ -11,6 +11,12 @@
  *   serve -- register the "paxsvc" service and answer PING
  *   list  -- enumerate services via LIST_SERVICES (paged)
  *   ping  -- GET "paxsvc" and call its PING transaction
+ *   propsvc -- setuid(10000), then one raw prop_msg
+ *     service.paxprobe=denied to property_service
+ *     (host-boot spike segment 2 probe cell 4: a
+ *     non-root write to service.* must be refused;
+ *     evidence is the supervisor/init denial log
+ *     plus the property's absence from the dump)
  * Evidence is written as files/markers under /data (the
  * supervisor's log shows the syscalls; marker names carry
  * the values, the established probe convention).
@@ -620,6 +626,55 @@ static int do_ping(void) {
     return 0;
 }
 
+/* ---- propsvc mode: non-root service.* write ---- */
+int socket(int domain, int type, int protocol);
+int connect(int fd, const void *addr, unsigned len);
+int setuid(unsigned uid);
+
+static int do_propsvc(void) {
+    /* prop_msg: cmd u32 + name[32] + value[92] */
+    static unsigned char msg[128];
+    struct {
+        unsigned short family;
+        char path[108];
+    } addr;
+    const char *name = "service.paxprobe";
+    const char *value = "denied";
+    const char *path = "/dev/socket/property_service";
+    unsigned i;
+    int fd;
+    /* Drop to an app uid first: the supervisor's
+     * setuid emulation files this in vcreds, so
+     * the property service's peer check sees
+     * 10000, not the probe script's root. */
+    setuid(10000);
+    for (i = 0; i < sizeof(msg); i++) msg[i] = 0;
+    msg[0] = 1; /* PROP_MSG_SETPROP, little-endian */
+    for (i = 0; name[i]; i++) msg[4 + i] = name[i];
+    for (i = 0; value[i]; i++) msg[36 + i] = value[i];
+    addr.family = 1; /* AF_UNIX */
+    for (i = 0; i < sizeof(addr.path); i++) addr.path[i] = 0;
+    for (i = 0; path[i]; i++) addr.path[i] = path[i];
+    fd = socket(1, 1, 0); /* AF_UNIX, SOCK_STREAM */
+    if (fd < 0) {
+        marker("/data/PROPS_SVC_NOSOCK");
+        return 1;
+    }
+    if (connect(fd, &addr, 2 + xstrlen(path)) < 0) {
+        marker("/data/PROPS_SVC_NOCONN");
+        close(fd);
+        return 1;
+    }
+    if (write(fd, msg, sizeof(msg)) != (int)sizeof(msg)) {
+        marker("/data/PROPS_SVC_SHORT");
+        close(fd);
+        return 1;
+    }
+    close(fd);
+    marker("/data/PROPS_SVC_SENT");
+    return 0;
+}
+
 int guest_main(int argc, char **argv, char **envp) {
     int i, rc = 1;
     (void)envp;
@@ -631,6 +686,7 @@ int guest_main(int argc, char **argv, char **envp) {
         else if (xstreq(argv[i], "waitmgr")) rc = do_waitmgr();
         else if (xstreq(argv[i], "ping")) rc = do_ping();
         else if (xstreq(argv[i], "pinggone")) rc = do_gone();
+        else if (xstreq(argv[i], "propsvc")) rc = do_propsvc();
         else continue;
         break;
     }

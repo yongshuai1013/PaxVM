@@ -6,11 +6,16 @@
 // build + static load in init's exact order, socket
 // pre-creation) and spawns the ten hardcoded services
 // as its own traced children, restarting them with
-// init's semantics. No property socket service yet:
-// that is segment 2 (spec 5.3/5.4), so guest setprop
-// writes have nowhere to go in this segment, exactly
-// as the spec's segment-1 acceptance allows (reads
-// must work; writes are segment 2's four probes).
+// init's semantics.
+// 0.9.179: segment 2 (spec 5.3/5.4) -- the property
+// socket service: /dev/socket/property_service
+// stream listener, prop_msg protocol, check_perms /
+// check_control_perms transcribed from GB
+// property_service.c, ctl.start/stop/restart routed
+// to the launcher, and the one property trigger
+// (service.bootanim.exit=1 stops bootanimation).
+// Peer identity comes from the vcreds book, the same
+// ledger patch_peercred rewrites SO_PEERCRED from.
 // Without the flag none of this code runs and the
 // init path is byte-for-byte the old behaviour.
 
@@ -371,6 +376,98 @@ pub fn service_env(def: &SvcDef) -> Vec<String> {
     env
 }
 
+// ---- property socket service (spec 5.3) ----
+// Tables and checks transcribed from GB
+// property_service.c (ps.c:60-102, 202-245) with
+// AID values from android_filesystem_config.h.
+
+pub const AID_SYSTEM: u32 = 1000;
+pub const AID_RADIO: u32 = 1001;
+pub const AID_LOG: u32 = 1007;
+pub const AID_DHCP: u32 = 1014;
+pub const AID_VPN: u32 = 1016;
+pub const AID_SHELL: u32 = 2000;
+
+/// property_perms (ps.c:60-86), whole table.
+pub const PROPERTY_PERMS: [(&str, u32, u32); 24] = [
+    ("net.rmnet0.", AID_RADIO, 0),
+    ("net.gprs.", AID_RADIO, 0),
+    ("net.ppp", AID_RADIO, 0),
+    ("ril.", AID_RADIO, 0),
+    ("gsm.", AID_RADIO, 0),
+    ("persist.radio", AID_RADIO, 0),
+    ("net.dns", AID_RADIO, 0),
+    ("net.", AID_SYSTEM, 0),
+    ("dev.", AID_SYSTEM, 0),
+    ("runtime.", AID_SYSTEM, 0),
+    ("hw.", AID_SYSTEM, 0),
+    ("sys.", AID_SYSTEM, 0),
+    ("service.", AID_SYSTEM, 0),
+    ("wlan.", AID_SYSTEM, 0),
+    ("dhcp.", AID_SYSTEM, 0),
+    ("dhcp.", AID_DHCP, 0),
+    ("vpn.", AID_SYSTEM, 0),
+    ("vpn.", AID_VPN, 0),
+    ("debug.", AID_SHELL, 0),
+    ("log.", AID_SHELL, 0),
+    ("service.adb.root", AID_SHELL, 0),
+    ("persist.sys.", AID_SYSTEM, 0),
+    ("persist.service.", AID_SYSTEM, 0),
+    ("persist.security.", AID_SYSTEM, 0),
+];
+
+/// check_perms (ps.c:225-245): root always; the
+/// ro. prefix is stripped before the table scan;
+/// a row matches on uid or gid (zero never does).
+pub fn check_perms(name: &str, uid: u32, gid: u32) -> bool {
+    if uid == 0 {
+        return true;
+    }
+    let name = name.strip_prefix("ro.").unwrap_or(name);
+    PROPERTY_PERMS.iter().any(|(prefix, puid, pgid)| {
+        name.starts_with(prefix)
+            && ((uid != 0 && *puid == uid)
+                || (gid != 0 && *pgid == gid))
+    })
+}
+
+/// check_control_perms (ps.c:202-220): system/root
+/// always; otherwise only dumpstate for shell/log.
+pub fn check_control_perms(
+    svc: &str,
+    uid: u32,
+    gid: u32,
+) -> bool {
+    if uid == AID_SYSTEM || uid == 0 {
+        return true;
+    }
+    svc == "dumpstate"
+        && ((uid != 0 && uid == AID_SHELL)
+            || (gid != 0 && gid == AID_LOG))
+}
+
+/// One prop_msg (ps.c:360-422): cmd u32 LE,
+/// name[32], value[92]; cmd 1 = PROP_MSG_SETPROP.
+/// name/value tails are force-NULed exactly as
+/// handle_property_set_fd does before use.
+pub fn parse_prop_msg(
+    buf: &[u8; 128],
+) -> Option<(String, String)> {
+    let cmd = u32::from_le_bytes(buf[0..4].try_into().unwrap());
+    if cmd != 1 {
+        return None;
+    }
+    let field = |bytes: &[u8]| -> String {
+        let mut b = bytes.to_vec();
+        if let Some(last) = b.last_mut() {
+            *last = 0;
+        }
+        let end = b.iter().position(|c| *c == 0).unwrap_or(b.len());
+        String::from_utf8_lossy(&b[..end]).into_owned()
+    };
+    Some((field(&buf[4..36]), field(&buf[36..128])))
+}
+
 // ---- service state machine (spec 3.5) ----
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -385,6 +482,10 @@ pub struct SvcRt {
     pub state: SvcState,
     pub restarts: u32,
     pub manual_stop: bool,
+    /// ctl.restart on a running service: stop it,
+    /// then spawn again from the exit seat instead
+    /// of settling Stopped.
+    pub pending_restart: bool,
     pub last_exit: String,
 }
 
@@ -394,6 +495,7 @@ impl SvcRt {
             state: SvcState::Stopped,
             restarts: 0,
             manual_stop: false,
+            pending_restart: false,
             last_exit: String::new(),
         }
     }
@@ -448,6 +550,26 @@ pub struct HostBoot {
     /// compat at the exec event, like the guest
     /// root's launch flip in init mode.
     pending_launch: HashSet<i32>,
+    /// property_service listener (spec 5.3), -1
+    /// until start_property_service binds it.
+    prop_listen_fd: i32,
+    /// Accepted property clients mid-message:
+    /// nonblocking fds with partial 128B buffers,
+    /// serviced from the tracer loop head so a
+    /// client that connects and stalls cannot
+    /// stall W0 the way init's blocking recv
+    /// could stall init.
+    prop_clients: Vec<PropClient>,
+}
+
+/// One accepted property_service connection.
+pub struct PropClient {
+    fd: i32,
+    buf: Vec<u8>,
+    pid: i32,
+    ruid: u32,
+    rgid: u32,
+    born: Instant,
 }
 
 impl HostBoot {
@@ -459,6 +581,8 @@ impl HostBoot {
             persist_loaded: false,
             svcs: SERVICES.iter().map(|_| SvcRt::new()).collect(),
             pending_launch: HashSet::new(),
+            prop_listen_fd: -1,
+            prop_clients: Vec::new(),
         }
     }
 
@@ -503,6 +627,18 @@ impl HostBoot {
             && name.starts_with("persist.")
         {
             self.write_persistent(name, value);
+        }
+        // The one property trigger (spec 5.4): the
+        // rc `on property:service.bootanim.exit=1`
+        // stop, checked on every applied write --
+        // socket and host-internal alike, as init's
+        // property_changed tail does. stop_service
+        // on a not-yet-started bootanimation (static
+        // load time) is a logged no-op.
+        if name == "service.bootanim.exit" && value == "1" {
+            hb!("trigger service.bootanim.exit=1: \
+stopping bootanimation");
+            self.stop_service("bootanimation");
         }
         true
     }
@@ -649,7 +785,7 @@ impl HostBoot {
         vcreds: &mut HashMap<i32, (u32, u32)>,
         coord: &mut CoordClient,
     ) {
-        hb!("mode=host-boot segment1: init binary retired, \
+        hb!("mode=host-boot segment2: init binary retired, \
 host orchestrates {} services", SERVICES.len());
         // early-init: evidence parity file.
         let _ = std::fs::write(
@@ -698,6 +834,10 @@ services will start without a workspace");
             self.load_prop_file("/system/default.prop");
             self.load_prop_file("/data/local.prop");
             self.load_persistent();
+            // start_property_service's tail
+            // (ps.c:525-533): the socket opens after
+            // the loads, before rc `on boot` runs.
+            self.start_property_service();
             for (k, v) in OOM_PROPS {
                 self.set_prop(k, v);
             }
@@ -715,6 +855,347 @@ set it; supervisor faked it in init mode)",
             self.spawn_service(idx, procs, vcreds, coord);
         }
         hb!("boot sequence complete");
+    }
+}
+
+impl HostBoot {
+    /// start_property_service's socket half
+    /// (ps.c:525-533, spec 5.3): stream, 0666,
+    /// backlog 8, nonblocking listener serviced
+    /// from the tracer loop head.
+    fn start_property_service(&mut self) {
+        let path = format!(
+            "{}/dev/socket/property_service",
+            self.rootfs
+        );
+        unsafe {
+            let fd = libc::socket(
+                libc::AF_UNIX,
+                libc::SOCK_STREAM
+                    | libc::SOCK_CLOEXEC
+                    | libc::SOCK_NONBLOCK,
+                0,
+            );
+            if fd < 0 {
+                hb!("property_service socket() failed \
+errno={}", errno());
+                return;
+            }
+            let cpath = CString::new(path.clone()).unwrap();
+            libc::unlink(cpath.as_ptr());
+            let mut addr: libc::sockaddr_un =
+                std::mem::zeroed();
+            addr.sun_family =
+                libc::AF_UNIX as libc::sa_family_t;
+            let bytes = path.as_bytes();
+            if bytes.len() >= addr.sun_path.len() {
+                hb!("property_service path too long");
+                libc::close(fd);
+                return;
+            }
+            for (i, b) in bytes.iter().enumerate() {
+                addr.sun_path[i] = *b as libc::c_char;
+            }
+            let len = (std::mem::offset_of!(
+                libc::sockaddr_un, sun_path
+            ) + bytes.len()) as libc::socklen_t;
+            if libc::bind(
+                fd,
+                &addr as *const libc::sockaddr_un
+                    as *const libc::sockaddr,
+                len,
+            ) != 0
+            {
+                hb!("property_service bind {path} failed \
+errno={}", errno());
+                libc::close(fd);
+                return;
+            }
+            libc::chmod(cpath.as_ptr(), 0o666);
+            if libc::listen(fd, 8) != 0 {
+                hb!("property_service listen failed \
+errno={}", errno());
+                libc::close(fd);
+                return;
+            }
+            self.prop_listen_fd = fd;
+            hb!("property_service listening \
+/dev/socket/property_service mode=666 backlog=8");
+        }
+    }
+
+    /// Service the property listener: accept what
+    /// is pending, read what each client has sent,
+    /// handle complete 128B messages. Called from
+    /// the tracer loop head and the deadline tick;
+    /// the loop's poll is capped while host-boot
+    /// runs so an idle guest still gets its
+    /// setprop answered within ~100ms.
+    pub fn service_props(
+        &mut self,
+        procs: &mut HashMap<i32, ProcState>,
+        vcreds: &mut HashMap<i32, (u32, u32)>,
+        coord: &mut CoordClient,
+    ) {
+        if self.prop_listen_fd < 0 {
+            return;
+        }
+        loop {
+            let fd = unsafe {
+                libc::accept4(
+                    self.prop_listen_fd,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
+                )
+            };
+            if fd < 0 {
+                break;
+            }
+            // SO_PEERCRED at accept, as init does;
+            // the kernel reports the app uid for
+            // every guest process, so identity is
+            // resolved through vcreds at handle time.
+            let mut cr: libc::ucred = unsafe { std::mem::zeroed() };
+            let mut cr_len =
+                std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+            let rc = unsafe {
+                libc::getsockopt(
+                    fd,
+                    libc::SOL_SOCKET,
+                    libc::SO_PEERCRED,
+                    &mut cr as *mut libc::ucred
+                        as *mut libc::c_void,
+                    &mut cr_len,
+                )
+            };
+            if rc != 0 {
+                hb!("sys_prop: SO_PEERCRED failed \
+errno={}; dropping client", errno());
+                unsafe { libc::close(fd) };
+                continue;
+            }
+            if self.prop_clients.len() >= 16 {
+                hb!("sys_prop: too many clients; \
+dropping pid={}", cr.pid);
+                unsafe { libc::close(fd) };
+                continue;
+            }
+            self.prop_clients.push(PropClient {
+                fd,
+                buf: Vec::new(),
+                pid: cr.pid,
+                ruid: cr.uid,
+                rgid: cr.gid,
+                born: Instant::now(),
+            });
+        }
+        let mut done: Vec<usize> = Vec::new();
+        for (i, c) in self.prop_clients.iter_mut().enumerate() {
+            let mut chunk = [0u8; 128];
+            loop {
+                let want = 128 - c.buf.len();
+                if want == 0 {
+                    break;
+                }
+                let n = unsafe {
+                    libc::read(
+                        c.fd,
+                        chunk.as_mut_ptr() as *mut libc::c_void,
+                        want.min(chunk.len()),
+                    )
+                };
+                if n > 0 {
+                    c.buf.extend_from_slice(&chunk[..n as usize]);
+                } else if n == 0 {
+                    // EOF: complete or mismatch.
+                    done.push(i);
+                    break;
+                } else if errno() == libc::EAGAIN {
+                    break;
+                } else {
+                    done.push(i);
+                    break;
+                }
+            }
+            if c.buf.len() >= 128 {
+                done.push(i);
+            } else if c.born.elapsed() > Duration::from_secs(5) {
+                hb!("sys_prop: client pid={} stalled \
+at {}B; dropping", c.pid, c.buf.len());
+                done.push(i);
+            }
+        }
+        done.sort_unstable();
+        done.dedup();
+        for i in done.into_iter().rev() {
+            let c = self.prop_clients.remove(i);
+            unsafe { libc::close(c.fd) };
+            if c.buf.len() == 128 {
+                let mut msg = [0u8; 128];
+                msg.copy_from_slice(&c.buf);
+                self.handle_prop_msg(
+                    &msg, c.pid, c.ruid, c.rgid,
+                    procs, vcreds, coord,
+                );
+            } else if !c.buf.is_empty() {
+                hb!("sys_prop: mis-match msg size \
+received: {} expected: 128 (pid={})",
+                    c.buf.len(), c.pid);
+            }
+        }
+    }
+}
+
+impl HostBoot {
+    /// handle_property_set_fd's dispatch
+    /// (ps.c:383-422): ctl.* to the control gate,
+    /// everything else to check_perms. Peer
+    /// identity: vcreds book first, coordinator's
+    /// global book second, then the existing
+    /// unknown-peer rule (patch_peercred's: a peer
+    /// under our own host uid speaks as (0,0)),
+    /// logged; a peer outside the guest uid is
+    /// not a guest at all and is refused.
+    fn handle_prop_msg(
+        &mut self,
+        msg: &[u8; 128],
+        pid: i32,
+        ruid: u32,
+        rgid: u32,
+        procs: &mut HashMap<i32, ProcState>,
+        vcreds: &mut HashMap<i32, (u32, u32)>,
+        coord: &mut CoordClient,
+    ) {
+        let Some((name, value)) = parse_prop_msg(msg) else {
+            hb!("sys_prop: unknown cmd from pid={pid}");
+            return;
+        };
+        let (vu, vg) = match vcreds.get(&pid) {
+            Some(c) => *c,
+            None => match coord.vcred_query(pid) {
+                Some(c) => c,
+                None => {
+                    if ruid != unsafe { libc::getuid() } as u32 {
+                        hb!("sys_prop: peer pid={pid} \
+ruid={ruid} is not a guest; refusing \
+name={name}");
+                        return;
+                    }
+                    hb!("sys_prop: peer pid={pid} not in \
+vcreds book; unknown-peer rule (0,0) \
+name={name}");
+                    (0, 0)
+                }
+            },
+        };
+        let _ = rgid;
+        if let Some(ctl) = name.strip_prefix("ctl.") {
+            if check_control_perms(&value, vu, vg) {
+                self.handle_control(
+                    ctl, &value, procs, vcreds, coord,
+                );
+            } else {
+                hb!("sys_prop: Unable to {ctl} service \
+ctl [{value}] vuid={vu} pid={pid}");
+            }
+            return;
+        }
+        if check_perms(&name, vu, vg) {
+            let applied = self.set_prop(&name, &value);
+            hb!("sys_prop: set {name}={value} \
+vuid={vu} pid={pid} applied={applied}");
+        } else {
+            hb!("sys_prop: permission denied \
+vuid={vu} name={name}");
+        }
+    }
+
+    /// handle_control_message (init.c): GB init
+    /// knows start/stop; restart is the spec's
+    /// addition (5.3), routed to the launcher.
+    /// Unknown service names log and do nothing.
+    fn handle_control(
+        &mut self,
+        ctl: &str,
+        svc: &str,
+        procs: &mut HashMap<i32, ProcState>,
+        vcreds: &mut HashMap<i32, (u32, u32)>,
+        coord: &mut CoordClient,
+    ) {
+        hb!("ctl.{ctl} {svc}");
+        match ctl {
+            "start" => {
+                self.start_service(svc, procs, vcreds, coord)
+            }
+            "stop" => self.stop_service(svc),
+            "restart" => {
+                self.restart_service(svc, procs, vcreds, coord)
+            }
+            _ => hb!("unknown control msg '{ctl}'"),
+        }
+    }
+
+    /// ctl.start / msg_start: spawn unless already
+    /// running; a pending restart fires now.
+    pub fn start_service(
+        &mut self,
+        name: &str,
+        procs: &mut HashMap<i32, ProcState>,
+        vcreds: &mut HashMap<i32, (u32, u32)>,
+        coord: &mut CoordClient,
+    ) {
+        let Some(idx) =
+            SERVICES.iter().position(|d| d.name == name)
+        else {
+            hb!("start {name}: unknown service");
+            return;
+        };
+        match self.svcs[idx].state {
+            SvcState::Running { pid, .. } => {
+                hb!("start {name}: already running pid={pid}");
+            }
+            SvcState::Stopping { pid, .. } => {
+                hb!("start {name}: stopping pid={pid}; \
+will restart on exit");
+                self.svcs[idx].pending_restart = true;
+            }
+            _ => {
+                self.svcs[idx].restarts = 0;
+                self.svcs[idx].pending_restart = false;
+                self.spawn_service(idx, procs, vcreds, coord);
+            }
+        }
+    }
+
+    /// ctl.restart: running services stop and
+    /// respawn from the exit seat; stopped ones
+    /// simply start.
+    pub fn restart_service(
+        &mut self,
+        name: &str,
+        procs: &mut HashMap<i32, ProcState>,
+        vcreds: &mut HashMap<i32, (u32, u32)>,
+        coord: &mut CoordClient,
+    ) {
+        let Some(idx) =
+            SERVICES.iter().position(|d| d.name == name)
+        else {
+            hb!("restart {name}: unknown service");
+            return;
+        };
+        match self.svcs[idx].state {
+            SvcState::Running { .. }
+            | SvcState::Stopping { .. } => {
+                self.stop_service(name);
+                // After stop_service, which clears
+                // any older pending restart.
+                self.svcs[idx].pending_restart = true;
+            }
+            _ => {
+                self.start_service(name, procs, vcreds, coord)
+            }
+        }
     }
 }
 
@@ -954,6 +1435,9 @@ impl HostBoot {
         &mut self,
         pid: i32,
         exit_desc: &str,
+        procs: &mut HashMap<i32, ProcState>,
+        vcreds: &mut HashMap<i32, (u32, u32)>,
+        coord: &mut CoordClient,
     ) -> bool {
         self.pending_launch.remove(&pid);
         let Some(idx) =
@@ -979,6 +1463,14 @@ impl HostBoot {
         }
         self.unlink_socket(def);
         self.svcs[idx].last_exit = exit_desc.to_string();
+        if self.svcs[idx].pending_restart {
+            // ctl.restart / ctl.start-while-stopping:
+            // respawn at once, no restart floor.
+            self.svcs[idx].pending_restart = false;
+            hb!("{} ctl restart: respawning", def.name);
+            self.spawn_service(idx, procs, vcreds, coord);
+            return true;
+        }
         match exit_decision(
             def.oneshot,
             self.svcs[idx].manual_stop,
@@ -1069,10 +1561,12 @@ SIGKILL", SERVICES[idx].name);
 impl HostBoot {
     /// stop semantics (spec 3.5): SIGTERM the
     /// service body, SIGKILL after the grace,
-    /// manual stop never restarts. Segment 1 has
-    /// no trigger/ctl caller yet (segment 2 wires
-    /// those); session end uses kill_all_drain.
-    #[allow(dead_code)]
+    /// manual stop never restarts. Callers since
+    /// segment 2: ctl.stop and the bootanim
+    /// trigger. Stopping an already-stopped
+    /// service is a logged no-op and writes no
+    /// init.svc.* (the trigger can fire during
+    /// static load, before anything started).
     pub fn stop_service(&mut self, name: &str) {
         let Some(idx) =
             SERVICES.iter().position(|d| d.name == name)
@@ -1081,6 +1575,7 @@ impl HostBoot {
             return;
         };
         self.svcs[idx].manual_stop = true;
+        self.svcs[idx].pending_restart = false;
         match self.svcs[idx].state {
             SvcState::Running { pid, .. } => {
                 hb!("stop {name} pid={pid}: SIGTERM");
@@ -1096,8 +1591,11 @@ impl HostBoot {
                 self.notify_svc(name, "stopped");
                 hb!("stop {name}: cancelled pending restart");
             }
-            _ => {
-                self.notify_svc(name, "stopped");
+            SvcState::Stopping { pid, .. } => {
+                hb!("stop {name}: already stopping pid={pid}");
+            }
+            SvcState::Stopped => {
+                hb!("stop {name}: already stopped");
             }
         }
     }
@@ -1122,6 +1620,20 @@ impl HostBoot {
         &mut self,
         procs: &HashMap<i32, ProcState>,
     ) {
+        if self.prop_listen_fd >= 0 {
+            unsafe { libc::close(self.prop_listen_fd) };
+            self.prop_listen_fd = -1;
+            let path = format!(
+                "{}/dev/socket/property_service",
+                self.rootfs
+            );
+            if let Ok(c) = CString::new(path) {
+                unsafe { libc::unlink(c.as_ptr()) };
+            }
+        }
+        for c in self.prop_clients.drain(..) {
+            unsafe { libc::close(c.fd) };
+        }
         let mut targets: Vec<i32> = Vec::new();
         for s in &self.svcs {
             if let Some(pid) = s.pid() {
@@ -1386,5 +1898,88 @@ androidboot.console=tty0",
             exit_decision(false, false, 0, t0),
             ExitDecision::RestartAt(t0 + RESTART_FLOOR)
         );
+    }
+
+    #[test]
+    fn check_perms_table() {
+        // Root always; app uid never for service.*.
+        assert!(check_perms("service.x", 0, 0));
+        assert!(!check_perms("service.x", 10000, 10000));
+        assert!(check_perms("service.x", AID_SYSTEM, 0));
+        // debug./log. are shell's (probe cell 2 is
+        // root, but adb shell writes ride this).
+        assert!(check_perms("debug.fromprobe", AID_SHELL, 0));
+        assert!(!check_perms("debug.fromprobe", 10000, 0));
+        // ro. stripped before scan: ro.net.* is
+        // radio/system territory, still not app.
+        assert!(check_perms("ro.net.dns1", AID_RADIO, 0));
+        assert!(!check_perms("ro.build.id", 10000, 10000));
+        // Specific rows before general: net.dns is
+        // radio's, net. is system's; both match
+        // their owners, neither matches app.
+        assert!(check_perms("net.dns1", AID_SYSTEM, 0));
+        assert!(check_perms("net.hostname", AID_SYSTEM, 0));
+        assert!(!check_perms("net.hostname", AID_RADIO, 0));
+        // persist.* only via the three subtrees.
+        assert!(check_perms("persist.sys.x", AID_SYSTEM, 0));
+        assert!(!check_perms("persist.other", AID_SYSTEM, 0));
+        // gid rows: none in property_perms carry a
+        // nonzero gid, so gid alone never grants.
+        assert!(!check_perms("service.x", 10000, AID_SYSTEM));
+    }
+
+    #[test]
+    fn check_control_perms_rules() {
+        assert!(check_control_perms("zygote", 0, 0));
+        assert!(check_control_perms("zygote", AID_SYSTEM, 0));
+        assert!(!check_control_perms("zygote", AID_SHELL, 0));
+        assert!(check_control_perms("dumpstate", AID_SHELL, 0));
+        assert!(check_control_perms("dumpstate", 10000, AID_LOG));
+        assert!(!check_control_perms("dumpstate", 10000, 10000));
+    }
+
+    #[test]
+    fn parse_prop_msg_shape() {
+        let mut buf = [0u8; 128];
+        buf[0..4].copy_from_slice(&1u32.to_le_bytes());
+        buf[4..4 + 13].copy_from_slice(b"debug.fromprb");
+        buf[36..36 + 3].copy_from_slice(b"yes");
+        assert_eq!(
+            parse_prop_msg(&buf),
+            Some(("debug.fromprb".into(), "yes".into()))
+        );
+        // Unterminated tails are force-NULed.
+        let mut full = [b'a'; 128];
+        full[0..4].copy_from_slice(&1u32.to_le_bytes());
+        let (n, v) = parse_prop_msg(&full).unwrap();
+        assert_eq!(n.len(), PROP_NAME_MAX - 1);
+        assert_eq!(v.len(), PROP_VALUE_MAX - 1);
+        // Unknown cmd refused.
+        buf[0..4].copy_from_slice(&2u32.to_le_bytes());
+        assert_eq!(parse_prop_msg(&buf), None);
+    }
+
+    #[test]
+    fn bootanim_trigger_and_stopped_noop() {
+        // HostBoot over a leaked area: the trigger
+        // write applies, stopping a never-started
+        // bootanimation writes no init.svc.*.
+        let mut area = vec![0u8; PA_SIZE];
+        prop_area_init(&mut area);
+        let mut hb = HostBoot::new("/nonexistent");
+        hb.area = area.as_mut_ptr();
+        assert!(hb.set_prop("service.bootanim.exit", "1"));
+        assert_eq!(
+            prop_get(&area, "service.bootanim.exit"),
+            Some("1")
+        );
+        assert_eq!(
+            prop_get(&area, "init.svc.bootanimation"),
+            None
+        );
+        // Other values do not trigger (no crash,
+        // plain write).
+        assert!(hb.set_prop("service.bootanim.exit", "0"));
+        std::mem::forget(area);
     }
 }
