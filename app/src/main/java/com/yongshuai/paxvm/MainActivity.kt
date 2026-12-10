@@ -429,16 +429,26 @@ class MainActivity : Activity() {
         "sleep 5",
         "/system/bin/lbprobe list2",
         // 0.9.177 host-boot spike segment 0: full
-        // property table into the kmsg capture (the
-        // existing log channel the shell dumps after
-        // the session). Same probe, same timing in
-        // both boot modes: the init-mode run is the
-        // gold standard, the host-boot run is judged
-        // against it (spec section 6). Measurement
+        // property table for the section 6 gold
+        // standard comparison. Same probe, same
+        // timing in both boot modes: the init-mode
+        // run is the gold standard, the host-boot
+        // run is judged against it. Measurement
         // only; boot behaviour is untouched.
-        "echo paxprobe-props-begin >> /dev/__kmsg__",
-        "/system/bin/getprop >> /dev/__kmsg__",
-        "echo paxprobe-props-end >> /dev/__kmsg__",
+        // 0.9.178: the table lands in a plain guest
+        // file, not the kmsg capture -- the 0.9.177
+        // field's dump lost its head (the begin
+        // marker plus the earliest-written
+        // init-derived ro.* and pax.stage) to that
+        // channel's bounded buffer. A file append
+        // has no bound; the shell merges the file
+        // into the session log at session end and
+        // the export carries it as props-dump.txt.
+        // The prepare step already deletes PROPS_*
+        // in /data, so each session starts clean.
+        "echo paxprobe-props-begin > /data/PROPS_DUMP.txt",
+        "/system/bin/getprop >> /data/PROPS_DUMP.txt",
+        "echo paxprobe-props-end >> /data/PROPS_DUMP.txt",
         "mkdir /data/PROPS_DUMPED",
         // S6 gun 4 white-box: gbprobe walks the real
         // graphics client stack step by step (GB_ markers)
@@ -1672,6 +1682,25 @@ class MainActivity : Activity() {
         for (f in anrFiles) {
             copyFile(f.name, f)
         }
+        // 0.9.178: the probe's property table as its
+        // own file -- the primary verdict location
+        // for the host-boot spike's section 6 table
+        // comparison (the session log carries the
+        // same lines as [props] at session end).
+        // Streamed copy, no size bound.
+        val propsFile = File(rootfsGBDir, "data/PROPS_DUMP.txt")
+        if (propsFile.exists() && propsFile.length() > 0) {
+            val before = count
+            copyFile("props-dump.txt", propsFile)
+            if (count > before) {
+                appendLog(
+                    "[shell] 已附帶 props-dump.txt" +
+                        "（${propsFile.length()} 位元組）",
+                )
+            }
+        } else {
+            appendLog("[shell] props-dump.txt 不存在或為空，未附帶")
+        }
         // Readable rendering of the guest channels.
         val gout = sink("guest-log.txt")
         if (gout != null) {
@@ -1990,6 +2019,32 @@ class MainActivity : Activity() {
                 if (lerr.exists() && lerr.length() > 0) {
                     lerr.readLines().forEach { appendLog("[loader] $it") }
                 }
+                // 0.9.178: the probe's full property
+                // table (segment 0 gold standard /
+                // segment 1 verdict), read back from
+                // the guest file it wrote -- no bounded
+                // channel anywhere on this path. The
+                // verdict line names completeness so a
+                // truncated table can never pass as a
+                // gold standard again.
+                val propsDump = File(rootfs, "data/PROPS_DUMP.txt")
+                if (propsDump.exists() && propsDump.length() > 0) {
+                    val lines = propsDump.readLines()
+                    lines.forEach { appendLog("[props] $it") }
+                    val v = judgePropsDump(lines)
+                    appendLog(
+                        "[shell] props dump: ${propsDump.length()} 位元組、" +
+                            "${v.lines} 行、begin=${v.hasBegin}、" +
+                            "end=${v.hasEnd}、" +
+                            if (v.missingKeys.isEmpty()) {
+                                "關鍵屬性齊全"
+                            } else {
+                                "缺關鍵屬性 ${v.missingKeys}"
+                            }
+                    )
+                } else {
+                    appendLog("[shell] props dump 不存在或為空（probe 未寫入）")
+                }
             }
             startupDiagnostics?.finish("supervisor exited with code $code")
             runOnUiThread {
@@ -2291,4 +2346,38 @@ internal fun parseFbPage(text: String): Pair<Int, Long>? {
         -1L
     }
     return yoff to seq
+}
+
+/** Completeness verdict for the probe's property
+ * table dump (0.9.178). The 0.9.177 field's table
+ * lost its head to the kmsg capture's bounded
+ * buffer -- begin marker and the earliest-written
+ * properties (init-derived ro.*, pax.stage) gone --
+ * and nothing in the log said so. The shell now
+ * judges every dump it merges: both markers must
+ * be present and the keys the section 6 comparison
+ * cannot do without must be in the table. */
+internal data class PropsDumpVerdict(
+    val lines: Int,
+    val hasBegin: Boolean,
+    val hasEnd: Boolean,
+    val missingKeys: List<String>,
+)
+
+internal fun judgePropsDump(lines: List<String>): PropsDumpVerdict {
+    val required = listOf("ro.hardware", "pax.stage", "ro.revision")
+    val present = lines.mapNotNull { line ->
+        // getprop line form: [name]: [value]
+        if (line.startsWith("[") && line.contains("]: [")) {
+            line.substring(1, line.indexOf("]: ["))
+        } else {
+            null
+        }
+    }.toSet()
+    return PropsDumpVerdict(
+        lines = lines.size,
+        hasBegin = lines.any { it.trim() == "paxprobe-props-begin" },
+        hasEnd = lines.any { it.trim() == "paxprobe-props-end" },
+        missingKeys = required.filter { it !in present },
+    )
 }
